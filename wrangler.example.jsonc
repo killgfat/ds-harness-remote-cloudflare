@@ -1,0 +1,86 @@
+// 本地使用：cp -n wrangler.example.jsonc wrangler.local.jsonc
+// 编辑副本后运行 npm run dev -- --config wrangler.local.jsonc。
+// GitHub 自动部署读取 wrangler.jsonc，线上变量在 Cloudflare 控制台设置。
+//
+// 标有 [Secret] 的值不要写进 vars。本地在 .dev.vars 中写入 变量名=值。
+// 线上可在控制台添加 Secret，或执行以下命令后按提示输入值：
+// npx wrangler secret put DSH_SERVER_PASSWORD --config wrangler.local.jsonc
+// 其他密钥同样操作，替换命令中的变量名即可。
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "ds-harness-remote-cloudflare",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-22",
+  "compatibility_flags": ["nodejs_compat"],
+  // 默认使用 workers.dev。使用自定义域名时，取消下一行注释并同步修改公开地址。
+  // "routes": [{ "pattern": "remote.example.com", "custom_domain": true }],
+  "vars": {
+    // 最小配置：填写账号和公开地址，另设登录密码。其余变量按需取消注释，数值也用字符串。
+    // [必填] 单账号登录名，首尾空白会被去除。更换账号会重置设备表、设备令牌和登录会话。
+    "DSH_SERVER_ACCOUNT": "you@example.com",
+
+    // [必填 Secret] DSH_SERVER_PASSWORD 登录密码，至少 12 个字符。
+    // 修改密码会使设备令牌和登录会话失效，已注册的设备仍保留。
+
+    // [生产必填] 客户端实际访问的源地址，包含协议、主机和可选端口，不含路径。
+    // 用于 Origin 校验和安全 Cookie。本地可通过 .dev.vars 覆盖为 http://localhost:8787。
+    // 未设置时回退到 http://localhost。
+    "DSH_SERVER_PUBLIC_URL": "https://ds-harness-remote-cloudflare.your-subdomain.workers.dev",
+
+    // STUN（可选）帮助 WebRTC 发现公网地址。多个 stun: 或 stuns: 地址用英文逗号分隔。
+    // 单独配置 STUN 不会开启 TURN。自建 TURN 地址不会自动生成 STUN 地址。
+    // "DSH_SERVER_STUN_URLS": "stun:stun.example.com:3478,stuns:stun.example.com:5349",
+
+    // TURN（可选）用于 WebRTC 中继。不配置时仍可使用 Worker Relay。
+    // 下列 A、B 两种服务最多选一种。凭据不完整或同时启用两种服务会导致 API 返回 503。
+
+    // A. Cloudflare Realtime TURN
+    // TURN Key ID 必须与下方 API Token 配套。Cloudflare 返回的 STUN 列表可与自定义 STUN 共用。
+    // "DSH_SERVER_CLOUDFLARE_TURN_KEY_ID": "your-turn-key-id",
+    // [Secret] DSH_SERVER_CLOUDFLARE_TURN_API_TOKEN 用于向 Cloudflare 申请临时 TURN 凭据。
+    // 凭据有效期，单位为秒，默认 86400，范围 60–172800。服务按设备缓存，临近过期时在下次请求中续签。
+    // "DSH_SERVER_CLOUDFLARE_TURN_TTL_SECONDS": "86400",
+
+    // B. 自建 coturn
+    // 必填服务地址，多个 turn: 或 turns: 地址用英文逗号分隔。再从 B1、B2 中选择一种认证方式。
+    // "DSH_SERVER_TURN_URLS": "turn:turn.example.com:3478?transport=udp,turns:turn.example.com:5349",
+    // B1. [Secret] DSH_SERVER_TURN_SECRET 与 coturn 共享的密钥，用于签发临时凭据。
+    // 临时凭据有效期，单位为秒，默认 300，范围 60–3600。静态凭据不使用此有效期。
+    // "DSH_SERVER_TURN_TTL_SECONDS": "300",
+    // B2. 静态用户名和密码必须成对配置。使用此方式时不要设置共享密钥。
+    // "DSH_SERVER_TURN_USERNAME": "your-turn-username",
+    // [Secret] DSH_SERVER_TURN_PASSWORD 与静态用户名对应的 coturn 密码。
+
+    // 传输白名单（可选）。留空或省略时，声明部署能提供的全部传输方式。
+    // 可选 lan（局域网）、p2p（直连）、turn（TURN 中继）、relay（Worker 转发密文）。
+    // 包含 turn 时必须已配置 A 或 B。省略 relay 会关闭 Worker 转发，直连失败时无法用它兜底。
+    // "DSH_SERVER_TRANSPORTS": "lan,p2p,relay",
+
+    // 心跳与清扫（可选）。以下时间均为正整数毫秒。
+    // 向客户端宣告的心跳间隔，默认 120000，范围 5000–300000。服务端空闲探测间隔上限为 75000。
+    // "DSH_SERVER_HEARTBEAT_INTERVAL_MS": "120000",
+    // 静默多久后断开。默认取心跳间隔的 3 倍，限制在 75000–600000，默认配置下为 360000。
+    // 手动设置时至少为心跳间隔的 2 倍，最多 600000。希望随心跳间隔自动调整时请省略。
+    // "DSH_SERVER_HEARTBEAT_DISCONNECT_MS": "360000",
+    // 有连接时两次清扫的最大间隔，默认 60000。握手或心跳即将超时时可提前唤醒。
+    // "DSH_SERVER_SWEEP_INTERVAL_MS": "60000",
+    // 无连接但路由写入仍需重试时的等待间隔，默认 300000。无待写数据时停止周期唤醒。
+    // "DSH_SERVER_SWEEP_IDLE_INTERVAL_MS": "300000",
+
+    // 网关日志级别（可选），默认 warn。可选 debug、info、warn、error、silent。
+    // info 会记录连接和断开事件，排查问题时可临时开启。
+    // "DSH_SERVER_LOG_LEVEL": "warn",
+  },
+  // REMOTE 是 Durable Object 绑定，由 Wrangler 注入，无需在 vars 或 Secrets 中重复设置。
+  "durable_objects": {
+    "bindings": [
+      { "name": "REMOTE", "class_name": "RemoteServer" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["RemoteServer"] }
+  ],
+  "observability": {
+    "enabled": true
+  }
+}

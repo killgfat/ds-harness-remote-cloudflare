@@ -1,0 +1,12 @@
+node_modules/
+.wrangler/
+dist/
+*.log
+.env
+.env.*
+.dev.vars*
+# Keep personal overrides out of Git.
+/wrangler.*.jsonc
+!/wrangler.example.jsonc
+/wrangler.json
+.DS_Store
