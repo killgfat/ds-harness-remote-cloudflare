@@ -1,6 +1,6 @@
 # Cloudflare Workers 部署与配置指南
 
-本指南说明 `ds-harness-remote-cloudflare` 的配置约定、架构、可选的 TURN/STUN 与传输白名单、持久化与会话生命周期、测试覆盖和现实限制。快速上手见 [README](../README.md)。
+本指南说明 `ds-harness-remote-cloudflare` 的配置约定、架构、可选的 TURN/STUN 与仅 Relay 模式、持久化与会话生命周期、测试覆盖和现实限制。快速上手见 [README](../README.md)。
 
 ## 1. 兼容范围
 
@@ -92,7 +92,7 @@ npx wrangler secret put DSH_SERVER_CLOUDFLARE_TURN_API_TOKEN --config wrangler.l
 
 如果使用自建 coturn，`DSH_SERVER_TURN_SECRET`（或静态 `DSH_SERVER_TURN_PASSWORD`）也应按敏感值处理，生产使用 `wrangler secret put`。
 
-如果账号缺失、密码少于 12 个字符、传输白名单无效，或 TURN/STUN 配置不完整，转发到 DO 的请求会返回 `503 SERVER_MISCONFIGURED`。响应会指出需要检查的配置项。排查时可请求 `/api/v1/auth/login`，仅请求 `/health` 无法发现这些问题。
+如果账号缺失、密码少于 12 个字符、TURN/STUN 配置不完整，或 `DSH_SERVER_MAX_UPLOAD_BYTES` 非法，转发到 DO 的请求会返回 `503 SERVER_MISCONFIGURED`。响应会指出需要检查的配置项。排查时可请求 `/api/v1/auth/login`，仅请求 `/health` 无法发现这些问题。
 
 ### 3.3 可选 TURN / STUN
 
@@ -127,19 +127,14 @@ TURN 只有配置了完整凭据源才会启用。**默认不配置任何 TURN �
 
 - **自建 coturn 模式**：不配 `DSH_SERVER_STUN_URLS` 时，返回的 `iceServers` 只有 TURN 条目，可能减少直连打洞的机会。想启用 STUN 需显式把 coturn 的 `stun:` 地址写入 `DSH_SERVER_STUN_URLS`（通常与 TURN 同主机同端口），例如 `"DSH_SERVER_STUN_URLS": "stun:coturn.example.com:3478"`。
 
-### 3.4 传输白名单 `DSH_SERVER_TRANSPORTS`
+### 3.4 仅 Relay 模式 `DSH_SERVER_WEBRTC_ENABLED`
 
-未设置（或空值）时不额外收紧：按实际可用能力声明。未配置 TURN 时不会声明 `transport.turn`；`attention.signal.v1` 等功能能力照常协商。设置后只接受逗号分隔的 `lan,p2p,turn,relay` 子集，并只过滤 `transport.*` 能力。
+与上游自建方案同名变量。默认启用（任何非 `0` 值都视为启用）；设为 `0` 时：
 
-| 值 | 效果 |
-| --- | --- |
-| `turn` | 只声明 `transport.turn`（需已配置 TURN 凭据源），关闭 Worker 的 relay 数据面 |
-| `lan,p2p,turn` | 关闭 Worker relay 数据面，保留直连与 TURN |
-| 含 `relay` 的组合 | 保留 Worker relay 数据面 |
-
-- 值里有未知名字，或写了 `turn` 却没配置 TURN 凭据源：`boot()` 记入 `configError`，转发到 DO 的请求返回 `503 SERVER_MISCONFIGURED`。
-- 协商不再要求 `preferredTransports` 必含 `relay`。如果双方能力的交集为空，只回一个可重试的 `CAPABILITY_NOT_SUPPORTED` 错误帧，不断开控制连接。
-- `relay` 帧只允许在协商过 `relay` 的 link 上转发。
+- `/ws/v1/connect` 的 `hello.ack` 只声明 `transport.relay`（保留 `attention.signal.v1` 等功能能力），并下发 `webrtcEnabled: false`。
+- 不再授权 `/api/v1/turn/credentials`，`/api/v1/account/devices` 的 `transport` 返回 `relay`。
+- 尝试列表与双方协商能力的交集为空时（例如仅 Relay 部署收到纯 WebRTC 尝试列表），只回一个可重试的 `CAPABILITY_NOT_SUPPORTED` 错误帧，不断开控制连接；`relay` 帧只允许在协商过 `relay` 的 link 上转发。
+- 与上游说明一致：Server 盲转发 Noise 密文，完整禁止控制通道内的带内 WebRTC 升级（`remote.transport.upgrade.v1`）还需要 Host 插件或客户端配套支持；这里的 `0` 关闭的是服务端 WebRTC 协调与能力声明。
 
 ### 3.5 其他可调参数
 
@@ -152,6 +147,8 @@ TURN 只有配置了完整凭据源才会启用。**默认不配置任何 TURN �
 | `DSH_SERVER_SWEEP_INTERVAL_MS` | `60000` | 有连接时 alarm 清扫周期上限 |
 | `DSH_SERVER_SWEEP_IDLE_INTERVAL_MS` | `300000` | 无连接但仍有待重试写入时的等待间隔 |
 | `DSH_SERVER_LOG_LEVEL` | `warn` | 日志级别；`info` 会增加 Workers Logs 输出 |
+| `DSH_SERVER_WEBRTC_ENABLED` | 启用 | 设为 `0` 时仅用 Relay（见 3.4）；其他值均视为启用 |
+| `DSH_SERVER_MAX_UPLOAD_BYTES` | 留空 | TURN/Relay 文件传输上限（字节），范围 1–1073741824（1 GiB）。在 `connect.incoming` 中下发给 Host；留空保持插件默认分档（20 MiB，会员 100 MiB）。非法值导致 `503 SERVER_MISCONFIGURED` |
 
 Hibernation + alarm 的设计目标是减少 DO 常驻时长和唤醒次数；实际用量、额度和账单以 Cloudflare 官方计费规则及你的部署情况为准，本仓库不提供成本承诺。
 
@@ -202,18 +199,17 @@ Vitest 通过 `@cloudflare/vitest-pool-workers` 在本地 workerd 上运行。�
 | `test/store.test.ts` | 写入失败、回滚、注册原子性和刷新历史清理 |
 | `test/ws.test.ts`、`test/hibernation.test.ts` | WebSocket 协商与转发、心跳、休眠恢复和空闲唤醒 |
 | `test/ice.test.ts`、`test/config.test.ts` | TURN 续签与缓存、并发请求、配置错误和健康检查 |
-| `test/attention.test.ts`、`test/transport-policy.test.ts` | attention 摘要与传输协商策略 |
+| `test/attention.test.ts`、`test/gateway-policy.test.ts`、`test/webrtc-upload.test.ts` | attention 摘要、传输协商与仅 Relay 模式、上传上限下发 |
 
 测试使用本地 workerd、模拟的 TURN 服务和测试凭据。实例驱逐和模拟时间推进可以验证状态恢复，真实客户端的长期连接、跨网重连、生产 TURN 连通性和实际计费仍需在部署环境中验证。
 
 ## 7. 文件布局
 
 - `src/index.ts`：Worker 入口、边缘短路、REST 路由、`RemoteServer` Durable Object、配置校验
-- `src/gateway.ts`：上游 Gateway 的 Workers 移植（`SocketLike`、alarm tick、attention、传输白名单过滤）
+- `src/gateway.ts`：上游 Gateway 的 Workers 移植（`SocketLike`、alarm tick、attention、WebRTC/Relay 能力协商）
 - `src/store.ts`：设备与令牌的更新、持久化和写入失败处理
 - `src/sessions.ts`：账号会话持久化、过期清理和容量限制
 - `src/ice.ts`：ICE 配置解析、coturn/Cloudflare TURN 凭据、STUN 合并、按设备缓存
-- `src/transports.ts`：`DSH_SERVER_TRANSPORTS` 解析、能力过滤和校验
 - `src/config.ts`、`src/logger.ts`：配置与时序归一化、日志
 - `src/protocol/`：上游协议拷贝（仅两处 TS 类型兼容调整）
 - `test/`：workerd 集成测试

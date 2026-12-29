@@ -15,17 +15,15 @@ import {
   type SecureHandshakePayload,
   type RelayPayload,
   type TransportSelectedPayload,
+  selectedTransports,
 } from './protocol/index.js'
 import { ApiError, Store } from './store.js'
 import { Logger, type LogLevel } from './logger.js'
-import { normalizeGatewayOptions, normalizeMaxFramesPerSec, type GatewayTimingOptions } from './config.js'
-import {
-  SUPPORTED_TRANSPORTS,
-  TRANSPORT_NAMES,
-  filterTransportCapabilities,
-  type TransportAllowlist,
-  type TransportName,
-} from './transports.js'
+import { normalizeGatewayOptions, normalizeMaxFramesPerSec, parseMaxUploadBytes, type GatewayTimingOptions } from './config.js'
+
+/** Transport capabilities the Server can advertise, in advertise order. */
+const SUPPORTED_TRANSPORTS = ['transport.lan', 'transport.p2p', 'transport.turn', 'transport.relay'] as const
+type TransportName = (typeof selectedTransports)[number]
 
 /**
  * The gateway runs on Cloudflare's WebSocket **Hibernation** API. That single
@@ -74,14 +72,10 @@ export interface GatewayOptions extends GatewayTimingOptions {
   logger?: Logger
   /** Advertise `transport.turn` (and accept TURN credential requests). */
   turnEnabled?: boolean
-  /**
-   * Transports to advertise and to allow on a link. `undefined` advertises every
-   * transport the deployment can serve, which is the historical behaviour.
-   * Dropping `relay` is what takes the Worker relay data plane out of the
-   * picture: peers then have to carry payload over LAN/P2P or Cloudflare
-   * Realtime TURN. See `src/transports.ts`.
-   */
-  transports?: TransportAllowlist
+  /** Allow WebRTC transports on the main Control connection (default true). */
+  webrtcEnabled?: boolean
+  /** Optional TURN/Relay file-transfer limit handed to the Host per connection. */
+  maxUploadBytes?: number
   /**
    * Sweep cadence while at least one socket is connected. The alarm also fires
    * earlier when a socket's own deadline is sooner, so this is only an upper
@@ -166,6 +160,8 @@ const ATTENTION_SIGNAL_REFILL_PER_SEC = 1
 export const MAX_ICE_CANDIDATES_PER_CONNECTION = 256
 /** Mirrors docs/protocol.md: Clients use max(server, local) and default to 12 s. */
 const WEBRTC_FALLBACK_TIMEOUT_MS = 12_000
+/** Shorter fallback budget when only direct LAN/P2P paths are available without TURN. */
+const DIRECT_ONLY_WEBRTC_FALLBACK_TIMEOUT_MS = 3_000
 
 /**
  * Routing state lives under one key on purpose: every wake-up reads it, and
@@ -258,9 +254,9 @@ export class Gateway {
   private lastAlarmProbe = 0
   private closed = false
   readonly turnEnabled: boolean
-  /** False when the allowlist took `transport.relay` out of service. */
-  readonly relayEnabled: boolean
-  private readonly transports: TransportAllowlist | undefined
+  /** False when `DSH_SERVER_WEBRTC_ENABLED=0` (Relay-only for `/ws/v1/connect`). */
+  readonly webrtcEnabled: boolean
+  private readonly maxUploadBytes: number | undefined
   readonly helloTimeoutMs: number
   readonly heartbeatIntervalMs: number
   readonly heartbeatDisconnectMs: number
@@ -292,8 +288,8 @@ export class Gateway {
     this.maxFramesPerSec = normalizeMaxFramesPerSec(options.maxFramesPerSec)
     this.logger = options.logger ?? new Logger('gateway', options.logLevel ?? 'info')
     this.turnEnabled = options.turnEnabled === true
-    this.transports = options.transports
-    this.relayEnabled = options.transports === undefined || options.transports.includes('relay')
+    this.webrtcEnabled = options.webrtcEnabled !== false
+    this.maxUploadBytes = parseMaxUploadBytes(options.maxUploadBytes)
     this.onAttentionSignal = options.onAttentionSignal
     this.onAttentionClear = options.onAttentionClear
     store.onInvalidate = id => this.disconnect(id, 'AUTH_INVALID')
@@ -520,6 +516,11 @@ export class Gateway {
     // A replacement connection may have won during the await: never ack
     // whichever peer happens to occupy the slot now.
     if (this.peers.get(next.peerId) !== peer || ws.readyState !== WS_OPEN) return
+    const webrtcEnabled = next.capabilities.some(capability =>
+      capability === 'transport.lan' || capability === 'transport.p2p' || capability === 'transport.turn')
+    const webrtcFallbackTimeoutMs = webrtcEnabled && !this.turnEnabled
+      ? DIRECT_ONLY_WEBRTC_FALLBACK_TIMEOUT_MS
+      : WEBRTC_FALLBACK_TIMEOUT_MS
     this.send(peer, createControlFrame('hello.ack', {
       protocol: 1,
       serverVersion: 'self-hosted/0.1.0',
@@ -528,8 +529,8 @@ export class Gateway {
       maxControlFrameBytes: MAX_CONTROL_FRAME_BYTES,
       maxRelayFrameBytes: MAX_RELAY_FRAME_BYTES,
       capabilities: next.capabilities,
-      webrtcEnabled: true,
-      webrtcFallbackTimeoutMs: WEBRTC_FALLBACK_TIMEOUT_MS,
+      webrtcEnabled,
+      webrtcFallbackTimeoutMs,
     }))
   }
 
@@ -844,6 +845,7 @@ export class Gateway {
    */
   async authorizeIce(deviceId: string, connectionId: string): Promise<boolean> {
     await this.ensureLoaded()
+    if (!this.webrtcEnabled) return false
     const link = this.links.get(connectionId)
     if (link === undefined) return false
     if (link.host !== deviceId && link.client !== deviceId) return false
@@ -853,13 +855,12 @@ export class Gateway {
   }
 
   private supportedCapabilities(): string[] {
-    return filterTransportCapabilities(
-      [
-        ...SUPPORTED_TRANSPORTS.filter(capability => capability !== 'transport.turn' || this.turnEnabled),
-        ATTENTION_SIGNAL_CAPABILITY,
-      ],
-      this.transports,
-    )
+    return [
+      ...(this.webrtcEnabled
+        ? SUPPORTED_TRANSPORTS.filter(capability => capability !== 'transport.turn' || this.turnEnabled)
+        : ['transport.relay']),
+      ATTENTION_SIGNAL_CAPABILITY,
+    ]
   }
 
   /**
@@ -913,13 +914,9 @@ export class Gateway {
       this.store.get(host.id)
       // The link coordinates only transports both peers actually advertised;
       // the Host receives the same intersection so it never sees a transport it
-      // could not have negotiated.
-      //
-      // Upstream additionally demands `relay` here (its "relay is the floor"
-      // assumption), so any attempt list without it was a protocol error. A
-      // deployment can now take the Worker relay data plane out of service with
-      // DSH_SERVER_TRANSPORTS, which makes that floor wrong: what remains true is
-      // "the intersection after filtering must not be empty".
+      // could not have negotiated. A Relay-only deployment
+      // (`DSH_SERVER_WEBRTC_ENABLED=0`) offers only `transport.relay`, so the
+      // intersection can be empty for a WebRTC-only attempt list.
       const preferredTransports = [...new Set(request.preferredTransports)].filter(transport =>
         peer.capabilities.includes(`transport.${transport}`) && host.capabilities.includes(`transport.${transport}`))
       if (preferredTransports.length === 0) {
@@ -956,6 +953,7 @@ export class Gateway {
         clientIdentityKey: this.store.get(peer.id).descriptor.identityKey,
         authorization: 'account',
         preferredTransports: link.preferredTransports,
+        ...(this.maxUploadBytes === undefined ? {} : { maxUploadBytes: this.maxUploadBytes }),
       }))
       return
     }
@@ -991,9 +989,8 @@ export class Gateway {
       else throw new ApiError('INVALID_MESSAGE')
       await this.persistLinks()
     } else if (frame.type === 'relay') {
-      // `relay` must have been negotiated on this specific link: a deployment
-      // that took the Worker relay data plane out of service (DSH_SERVER_TRANSPORTS)
-      // must not carry frames for a link created or persisted before that change.
+      // `relay` must have been negotiated on this specific link: a link that
+      // only offered direct paths must not carry relay frames.
       if (!link.preferredTransports.includes('relay')) throw new ApiError('INVALID_MESSAGE')
       const counter = (frame.payload as RelayPayload).counter
       if (link.stage !== 'ready' || counter <= (link.counters.get(peer.id) ?? -1)) throw new ApiError('INVALID_MESSAGE')
@@ -1087,7 +1084,7 @@ export class Gateway {
     if (peer.id !== link.client) return
     if (link.stage !== 'accepted' && link.stage !== 'handshake') throw new ApiError('INVALID_MESSAGE')
     const transport: TransportName = payload.transport
-    if (!TRANSPORT_NAMES.includes(transport)) throw new ApiError('INVALID_MESSAGE')
+    if (!(selectedTransports as readonly string[]).includes(transport)) throw new ApiError('INVALID_MESSAGE')
     const selected = transport === 'lan' && !link.preferredTransports.includes('lan') && link.preferredTransports.includes('p2p')
       ? 'p2p'
       : transport

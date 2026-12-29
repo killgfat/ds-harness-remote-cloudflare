@@ -51,10 +51,15 @@
     // "DSH_SERVER_TURN_USERNAME": "your-turn-username",
     // [Secret] DSH_SERVER_TURN_PASSWORD 与静态用户名对应的 coturn 密码。
 
-    // 传输白名单（可选）。留空或省略时，声明部署能提供的全部传输方式。
-    // 可选 lan（局域网）、p2p（直连）、turn（TURN 中继）、relay（Worker 转发密文）。
-    // 包含 turn 时必须已配置 A 或 B。省略 relay 会关闭 Worker 转发，直连失败时无法用它兜底。
-    // "DSH_SERVER_TRANSPORTS": "lan,p2p,relay",
+    // 仅 Relay 模式（可选）。设为 "0" 时 /ws/v1/connect 不进行服务端 WebRTC 协调，
+    // hello.ack 只声明 transport.relay。默认启用（任何非 "0" 值均视为启用）。
+    // 完整禁止带内 WebRTC 升级还需 Host 插件或客户端配套支持。
+    // "DSH_SERVER_WEBRTC_ENABLED": "1",
+
+    // TURN/Relay 文件传输上限（可选），单位字节，范围 1–1073741824（1 GiB）。
+    // Server 在 connect.incoming 中下发给 Host，LAN/P2P 不经过服务端，仍由插件限制为 1 GiB。
+    // 留空保持插件默认额度（20 MiB，会员 100 MiB）。
+    // "DSH_SERVER_MAX_UPLOAD_BYTES": "1073741824",
 
     // 心跳与清扫（可选）。以下时间均为正整数毫秒。
     // 向客户端宣告的心跳间隔，默认 120000，范围 5000–300000。服务端空闲探测间隔上限为 75000。

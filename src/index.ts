@@ -5,13 +5,8 @@ import { ApiError, Store, deriveVerifier, equal, hash, secret, turnCredential, t
 import { AccountSessions, ACCOUNT_SESSIONS_KEY, ACCOUNT_SESSION_TTL_MS } from './sessions.js'
 import type { LogLevel } from './logger.js'
 import { Gateway, type GatewayHost, type SocketLike } from './gateway.js'
+import { parseMaxUploadBytes } from './config.js'
 import { buildIceServers, isTurnEnabled, parseIceConfig, type IceConfig, type IceMemo, type IceServer } from './ice.js'
-import {
-  TRANSPORT_ENV_NAME,
-  parseTransportAllowlist,
-  validateTransportAllowlist,
-  type TransportAllowlist,
-} from './transports.js'
 
 export interface Env {
   REMOTE: DurableObjectNamespace<RemoteServer>
@@ -28,17 +23,10 @@ export interface Env {
   DSH_SERVER_CLOUDFLARE_TURN_KEY_ID?: string
   DSH_SERVER_CLOUDFLARE_TURN_API_TOKEN?: string
   DSH_SERVER_CLOUDFLARE_TURN_TTL_SECONDS?: string
-  /**
-   * Transport capability allowlist: a comma-separated subset of
-   * lan,p2p,turn,relay. Unset keeps the historical behaviour (advertise every
-   * transport the deployment can serve).
-   *
-   * `turn` is what takes the Worker relay data plane out of the picture: with
-   * `DSH_SERVER_TRANSPORTS=turn` the Server stops advertising `transport.relay`,
-   * and peers therefore have to carry payload through Cloudflare Realtime TURN.
-   * `lan,p2p,turn` keeps direct connections working while still disabling relay.
-   */
-  DSH_SERVER_TRANSPORTS?: string
+  /** Set to "0" to advertise Relay only on /ws/v1/connect (default enabled). */
+  DSH_SERVER_WEBRTC_ENABLED?: string
+  /** Optional TURN/Relay file-transfer limit in bytes; unset keeps client defaults. */
+  DSH_SERVER_MAX_UPLOAD_BYTES?: string
   /**
    * Cost knobs. All optional; the defaults are tuned for the free plan.
    * Raising the heartbeat interval cuts DO requests linearly but delays
@@ -98,15 +86,13 @@ export class RemoteServer extends DurableObject<Env> {
     // drop (or keep) the Worker relay data plane. An unusable value is reported
     // through the same 503 path instead of throwing out of the constructor,
     // which the platform would surface as an opaque error 1101.
-    let transports: TransportAllowlist | undefined
+    const webrtcEnabled = this.env.DSH_SERVER_WEBRTC_ENABLED !== '0'
+    let maxUploadBytes: number | undefined
     try {
       this.ice = parseIceConfig(this.env as unknown as Record<string, string | undefined>)
-      transports = parseTransportAllowlist(this.env.DSH_SERVER_TRANSPORTS)
-      if (transports !== undefined) {
-        problems.push(...validateTransportAllowlist(transports, { turnEnabled: isTurnEnabled(this.ice) }))
-      }
+      maxUploadBytes = parseMaxUploadBytes(this.env.DSH_SERVER_MAX_UPLOAD_BYTES)
     } catch (error) {
-      problems.push(error instanceof Error ? error.message : `${TRANSPORT_ENV_NAME} is invalid`)
+      problems.push(error instanceof Error ? error.message : 'Server configuration is invalid')
     }
     if (problems.length > 0) { this.configError = problems.join('; '); return }
     const salt = saved?.salt ?? secret()
@@ -143,9 +129,8 @@ export class RemoteServer extends DurableObject<Env> {
     }
     const gateway = new Gateway(store, this.origin, host, {
       turnEnabled: isTurnEnabled(this.ice),
-      // Parsed once in boot(): undefined means "advertise everything", which is
-      // exactly the behaviour before DSH_SERVER_TRANSPORTS existed.
-      transports,
+      webrtcEnabled,
+      maxUploadBytes,
       // Default to 'warn': every info line is one Workers Log event, and the
       // connection lifecycle alone would emit two (connect + disconnect) per
       // session. Set DSH_SERVER_LOG_LEVEL=info when actually debugging.
@@ -258,7 +243,8 @@ export class RemoteServer extends DurableObject<Env> {
    * configured and the allowlist did not switch `relay` off.
    */
   private transportMode(): 'relay' | 'webrtc' {
-    return this.gateway.relayEnabled && !isTurnEnabled(this.ice) ? 'relay' : 'webrtc'
+    if (!this.gateway.webrtcEnabled) return 'relay'
+    return isTurnEnabled(this.ice) ? 'webrtc' : 'relay'
   }
 
   async fetch(req: Request): Promise<Response> {

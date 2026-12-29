@@ -38,7 +38,9 @@ npx wrangler secret put DSH_SERVER_PASSWORD --config wrangler.local.jsonc
 npm run deploy -- --config wrangler.local.jsonc
 ```
 
-将同一个 HTTPS 地址填入 Host 和客户端。无需配置 TURN 就能使用 Relay。配置 WebRTC、TURN、STUN 和传输白名单的步骤见[部署指南](docs/cloudflare-workers.md)。
+将同一个 HTTPS 地址填入 Host 和客户端。无需配置 TURN 就能使用 Relay。配置 WebRTC、TURN 和 STUN 的步骤见[部署指南](docs/cloudflare-workers.md)。
+
+对齐上游自建方案的两个可选变量：`DSH_SERVER_WEBRTC_ENABLED=0` 让 `/ws/v1/connect` 仅用 Relay（`hello.ack` 只声明 `transport.relay` 并下发 `webrtcEnabled: false`）；`DSH_SERVER_MAX_UPLOAD_BYTES` 调整 TURN/Relay 文件传输上限，取值 1–1073741824 字节（最高 1 GiB），留空保持插件默认额度。
 
 ## 测试与限制
 

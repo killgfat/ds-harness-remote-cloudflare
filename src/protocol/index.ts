@@ -106,6 +106,8 @@ export const SERVER_SHUTDOWN_CLOSE_REASON: string = SERVER_SHUTDOWN_REASON_NAME
 export const PROTOCOL_VERSION = 1
 export const MAX_CONTROL_FRAME_BYTES = 64 * 1024
 export const MAX_RELAY_FRAME_BYTES = 1024 * 1024
+/** Upper bound for TURN/Relay workspace uploads (and `DSH_SERVER_MAX_UPLOAD_BYTES`). */
+export const MAX_WORKSPACE_UPLOAD_BYTES = 1024 ** 3
 export const SECURE_FRAGMENT_CHUNK_BYTES = 48 * 1024
 export const MAX_SECURE_MESSAGE_BYTES = 4 * 1024 * 1024
 export const NEGOTIATED_SECURE_MESSAGE_BYTES = 16 * 1024 * 1024
@@ -539,6 +541,8 @@ export interface ConnectIncomingPayload {
   clientIdentityKey: string
   authorization: 'account'
   preferredTransports: Array<'lan' | 'p2p' | 'turn' | 'relay'>
+  /** Optional TURN/Relay upload limit in bytes, handed to the Host per connection. */
+  maxUploadBytes?: number
   /** Optional independent Relay data-plane assignment. */
   relayEndpoint?: string
   relayTicket?: string
@@ -1407,6 +1411,7 @@ export const connectIncomingPayloadSchema = z.object({
   preferredTransports: z.array(z.unknown()).min(1).max(MAX_PREFERRED_TRANSPORT_ENTRIES).pipe(
     z.array(transportEnum),
   ),
+  maxUploadBytes: z.number().int().positive().max(MAX_WORKSPACE_UPLOAD_BYTES).optional(),
   relayEndpoint: z.string().url().optional(),
   relayTicket: z.string().min(1).optional(),
   relayNodeId: z.string().min(1).optional(),
