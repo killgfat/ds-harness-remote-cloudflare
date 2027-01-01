@@ -140,3 +140,30 @@ export function normalizeGatewayOptions(options?: GatewayTimingOptions | null): 
     forceTerminateGraceMs: normalizeForceTerminateGraceMs(source.forceTerminateGraceMs),
   }
 }
+
+export interface RefreshPolicy {
+  sliding: boolean
+  maxLifetimeDays?: number
+}
+
+/**
+ * Strictly parse the optional refresh sliding policy. Unset or empty values
+ * keep the legacy fixed 30-day expiry. A max lifetime is only meaningful with
+ * sliding enabled and is bounded to the upstream 30..36500 day range.
+ */
+export function parseRefreshPolicy(env: {
+  DSH_SERVER_REFRESH_SLIDING_ENABLED?: string
+  DSH_SERVER_REFRESH_MAX_LIFETIME_DAYS?: string
+}): RefreshPolicy {
+  const flag = env.DSH_SERVER_REFRESH_SLIDING_ENABLED?.trim() || '0'
+  if (!['0', '1', 'false', 'true'].includes(flag)) {
+    throw new Error('Invalid DSH_SERVER_REFRESH_SLIDING_ENABLED: expected 0, 1, false or true.')
+  }
+  const sliding = flag === '1' || flag === 'true'
+  const days = env.DSH_SERVER_REFRESH_MAX_LIFETIME_DAYS?.trim()
+  if (!days) return { sliding }
+  if (!sliding || !/^\d+$/.test(days) || Number(days) < 30 || Number(days) > 36500) {
+    throw new Error('DSH_SERVER_REFRESH_MAX_LIFETIME_DAYS requires sliding renewal and an integer from 30 to 36500.')
+  }
+  return { sliding, maxLifetimeDays: Number(days) }
+}

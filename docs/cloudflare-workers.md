@@ -92,7 +92,7 @@ npx wrangler secret put DSH_SERVER_CLOUDFLARE_TURN_API_TOKEN --config wrangler.l
 
 如果使用自建 coturn，`DSH_SERVER_TURN_SECRET`（或静态 `DSH_SERVER_TURN_PASSWORD`）也应按敏感值处理，生产使用 `wrangler secret put`。
 
-如果账号缺失、密码少于 12 个字符、TURN/STUN 配置不完整，或 `DSH_SERVER_MAX_UPLOAD_BYTES` 非法，转发到 DO 的请求会返回 `503 SERVER_MISCONFIGURED`。响应会指出需要检查的配置项。排查时可请求 `/api/v1/auth/login`，仅请求 `/health` 无法发现这些问题。
+如果账号缺失、密码少于 12 个字符、TURN/STUN 配置不完整，或 `DSH_SERVER_MAX_UPLOAD_BYTES`、`DSH_SERVER_REFRESH_SLIDING_ENABLED`、`DSH_SERVER_REFRESH_MAX_LIFETIME_DAYS` 非法，转发到 DO 的请求会返回 `503 SERVER_MISCONFIGURED`。响应会指出需要检查的配置项。排查时可请求 `/api/v1/auth/login`，仅请求 `/health` 无法发现这些问题。
 
 ### 3.3 可选 TURN / STUN
 
@@ -149,6 +149,8 @@ TURN 只有配置了完整凭据源才会启用。**默认不配置任何 TURN �
 | `DSH_SERVER_LOG_LEVEL` | `warn` | 日志级别；`info` 会增加 Workers Logs 输出 |
 | `DSH_SERVER_WEBRTC_ENABLED` | 启用 | 设为 `0` 时仅用 Relay（见 3.4）；其他值均视为启用 |
 | `DSH_SERVER_MAX_UPLOAD_BYTES` | 留空 | TURN/Relay 文件传输上限（字节），范围 1–1073741824（1 GiB）。在 `connect.incoming` 中下发给 Host；留空保持插件默认分档（20 MiB，会员 100 MiB）。非法值导致 `503 SERVER_MISCONFIGURED` |
+| `DSH_SERVER_REFRESH_SLIDING_ENABLED` | 关闭（`0`） | 设备刷新令牌滑动续期开关，去除首尾空白后只接受 `0`、`1`、`false`、`true`。默认关闭时，refresh token 从首次签发起固定有效 30 天，轮换保留原到期时间；开启后每次成功轮换都续为当前时间起 30 天。其他值导致 `503 SERVER_MISCONFIGURED` |
+| `DSH_SERVER_REFRESH_MAX_LIFETIME_DAYS` | 留空 | 仅在开启滑动续期时有效，范围 30–36500 的整数。设置后每次续期的到期时间不超过「首次授权时间 + 该天数」；留空表示不限制总期限。未开启滑动续期、非整数或越界值导致 `503 SERVER_MISCONFIGURED` |
 
 Hibernation + alarm 的设计目标是减少 DO 常驻时长和唤醒次数；实际用量、额度和账单以 Cloudflare 官方计费规则及你的部署情况为准，本仓库不提供成本承诺。
 
@@ -158,7 +160,9 @@ Hibernation + alarm 的设计目标是减少 DO 常驻时长和唤醒次数；�
 
 登录会话的有效期为 8 小时，最多同时保留 256 个。服务将会话令牌的摘要和到期时间写入 `account:sessions`，首次处理账号请求时才读取。Durable Object 休眠或驱逐后，未过期的会话仍可使用。退出登录会同步删除对应记录。旧版本仅在内存里保存会话，升级后需要重新登录一次。
 
-`state` 保存账号、密码校验值、设备和设备令牌。每次实例重建仍会执行 PBKDF2 以检测密码变更，配置未变时跳过写入。设备注册将设备与凭据一起保存。刷新响应丢失时，可以用上一次的刷新令牌取回同一组后继凭据，直到这组凭据再次轮换。设备或令牌写入失败时，请求会返回错误，内存状态回滚。设备与令牌仍共用一个存储键，高频轮换时需关注单值大小和全量写入成本。
+`state` 保存账号、密码校验值、设备和设备令牌。每次实例重建仍会执行 PBKDF2 以检测密码变更，配置未变时跳过写入。设备注册将设备与凭据一起保存。刷新响应丢失时，可以用上一次的刷新令牌取回同一组后继凭据（包括后继的 access/refresh token 与 refresh 到期时间），直到这组凭据再次轮换；恢复元数据随 `state` 一起持久化，DO 驱逐后仍可重放，后继过期后恢复返回既有 `401 TOKEN_EXPIRED`。旧记录缺少新增字段时仍可读取：默认继续按原有的固定到期语义处理，开启滑动续期时根据原到期时间推导首次授权时间。
+
+开启滑动续期后，每次成功轮换把新 refresh 到期时间设为当前时间 + 30 天，并在令牌记录中保留首次授权时间 `startedAt`；配置总期限时到期时间再受 `startedAt + maxLifetimeDays` 上限约束，达到上限后轮换返回 `TOKEN_EXPIRED`。恢复元数据中的 `recovery.refreshExpires` 记录对应后继的到期时间。该功能不新增存储键、DO 读取或 alarm，每次成功轮换仍通过原有的一次全量 `state` 写入原子提交。设备或令牌写入失败时，请求会返回错误，内存状态回滚。设备与令牌仍共用一个存储键，高频轮换时需关注单值大小和全量写入成本。
 
 修改部署账号会重置设备表、设备令牌和账号会话。修改密码会清空设备令牌和账号会话，保留设备注册信息。旧 Node 服务使用 scrypt，本项目使用 PBKDF2-SHA256，无法直接导入旧版 `data/state.json`。
 
@@ -196,7 +200,8 @@ Vitest 通过 `@cloudflare/vitest-pool-workers` 在本地 workerd 上运行。�
 | --- | --- |
 | `test/server.test.ts`、`test/account-devices.test.ts` | 登录、设备注册、凭据轮换、设备改名、吊销、持久化 |
 | `test/sessions.test.ts` | 会话跨实例恢复、退出、过期、容量限制与账号配置变更 |
-| `test/store.test.ts` | 写入失败、回滚、注册原子性和刷新历史清理 |
+| `test/store.test.ts` | 写入失败、回滚、注册原子性、刷新历史清理、滑动续期与总期限 |
+| `test/refresh-policy.test.ts` | 滑动续期配置、丢失响应跨 DO 驱逐重放与过期恢复 |
 | `test/ws.test.ts`、`test/hibernation.test.ts` | WebSocket 协商与转发、心跳、休眠恢复和空闲唤醒 |
 | `test/ice.test.ts`、`test/config.test.ts` | TURN 续签与缓存、并发请求、配置错误和健康检查 |
 | `test/attention.test.ts`、`test/gateway-policy.test.ts`、`test/webrtc-upload.test.ts` | attention 摘要、传输协商与仅 Relay 模式、上传上限下发 |

@@ -5,7 +5,7 @@ import { ApiError, Store, deriveVerifier, equal, hash, secret, turnCredential, t
 import { AccountSessions, ACCOUNT_SESSIONS_KEY, ACCOUNT_SESSION_TTL_MS } from './sessions.js'
 import type { LogLevel } from './logger.js'
 import { Gateway, type GatewayHost, type SocketLike } from './gateway.js'
-import { parseMaxUploadBytes } from './config.js'
+import { parseMaxUploadBytes, parseRefreshPolicy, type RefreshPolicy } from './config.js'
 import { buildIceServers, isTurnEnabled, parseIceConfig, type IceConfig, type IceMemo, type IceServer } from './ice.js'
 
 export interface Env {
@@ -27,6 +27,9 @@ export interface Env {
   DSH_SERVER_WEBRTC_ENABLED?: string
   /** Optional TURN/Relay file-transfer limit in bytes; unset keeps client defaults. */
   DSH_SERVER_MAX_UPLOAD_BYTES?: string
+  /** Refresh-token lifetime policy; default keeps the initial fixed 30-day deadline. */
+  DSH_SERVER_REFRESH_SLIDING_ENABLED?: string
+  DSH_SERVER_REFRESH_MAX_LIFETIME_DAYS?: string
   /**
    * Cost knobs. All optional; the defaults are tuned for the free plan.
    * Raising the heartbeat interval cuts DO requests linearly but delays
@@ -88,9 +91,11 @@ export class RemoteServer extends DurableObject<Env> {
     // which the platform would surface as an opaque error 1101.
     const webrtcEnabled = this.env.DSH_SERVER_WEBRTC_ENABLED !== '0'
     let maxUploadBytes: number | undefined
+    let refreshPolicy: RefreshPolicy = { sliding: false }
     try {
       this.ice = parseIceConfig(this.env as unknown as Record<string, string | undefined>)
       maxUploadBytes = parseMaxUploadBytes(this.env.DSH_SERVER_MAX_UPLOAD_BYTES)
+      refreshPolicy = parseRefreshPolicy(this.env)
     } catch (error) {
       problems.push(error instanceof Error ? error.message : 'Server configuration is invalid')
     }
@@ -113,7 +118,7 @@ export class RemoteServer extends DurableObject<Env> {
         await txn.put('state', state)
       })
     }
-    const store = new Store(state, account, snapshot => this.ctx.storage.put('state', snapshot))
+    const store = new Store(state, account, snapshot => this.ctx.storage.put('state', snapshot), refreshPolicy)
     // The gateway drives the Durable Object through this host surface: the
     // Hibernation API for sockets, and DO storage for the state that must
     // outlive an eviction (logical links and their replay counters).

@@ -71,10 +71,14 @@ describe('self-hosted server on Workers', () => {
     expect(rotated.status).toBe(200)
     const next: any = await rotated.json()
     expect(next.accessToken).not.toBe(clientTokens.accessToken)
+    // Default policy keeps the initial fixed refresh deadline across rotation.
+    expect(next.refreshTokenExpiresAt).toBe(clientTokens.refreshTokenExpiresAt)
     // Replaying the consumed token returns the same successor instead of failing.
     const replay = await call('/api/v1/auth/refresh', jsonPost(payload))
     expect(replay.status).toBe(200)
-    expect((await replay.json() as any).accessToken).toBe(next.accessToken)
+    const replayed: any = await replay.json()
+    expect(replayed.accessToken).toBe(next.accessToken)
+    expect(replayed.refreshTokenExpiresAt).toBe(next.refreshTokenExpiresAt)
     clientTokens = next
   })
 

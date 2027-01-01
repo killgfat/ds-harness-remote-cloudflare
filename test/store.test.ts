@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { ApiError, Store, hash, type StoreState } from '../src/store.js'
 
 const ACCOUNT = 'owner@example.com'
@@ -270,5 +270,205 @@ describe('Store refresh history cleanup and recovery', () => {
     const otherRotated = store.refresh('other', other.refreshToken)
     await store.flush()
     expect(store.authenticate(otherRotated.accessToken).descriptor.deviceId).toBe('other')
+  })
+})
+
+
+describe('Store sliding refresh expiration', () => {
+  const DAY = 86_400_000
+  const START = 1_800_000_000_000
+
+  function descriptorFor(deviceId: string) {
+    return descriptor(deviceId)
+  }
+
+  it('keeps the legacy fixed 30-day deadline by default', async () => {
+    let now = START
+    const spy = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    try {
+      const store = new Store(emptyState(), ACCOUNT, async () => {})
+      const first = store.register(descriptorFor('d1'))
+      expect(first.refreshTokenExpiresAt).toBe(START + 30 * DAY)
+      now += 10 * DAY
+      const second = store.refresh('d1', first.refreshToken)
+      expect(second.refreshTokenExpiresAt).toBe(first.refreshTokenExpiresAt)
+      now += 25 * DAY
+      expectApiError(() => store.refresh('d1', second.refreshToken), 'TOKEN_EXPIRED')
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('slides the refresh deadline on rotation while keeping the original startedAt', async () => {
+    let now = START
+    const persisted: StoreState[] = []
+    const spy = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    try {
+      const store = new Store(emptyState(), ACCOUNT, async snapshot => { persisted.push(clone(snapshot)) }, { sliding: true })
+      const first = store.register(descriptorFor('d1'))
+      await store.flush()
+      expect(first.refreshTokenExpiresAt).toBe(START + 30 * DAY)
+      expect(persisted).toHaveLength(1)
+
+      now += 10 * DAY
+      const second = store.refresh('d1', first.refreshToken)
+      await store.flush()
+      expect(second.refreshTokenExpiresAt).toBe(now + 30 * DAY)
+      expect(persisted).toHaveLength(2)
+      const secondRecord = persisted.at(-1)!.tokens[hash(second.refreshToken)]!
+      expect(secondRecord.startedAt).toBe(START)
+      const firstRecord = persisted.at(-1)!.tokens[hash(first.refreshToken)]!
+      expect(firstRecord.used).toBe(true)
+      expect(firstRecord.recovery?.refreshExpires).toBe(second.refreshTokenExpiresAt)
+      expect(firstRecord.recovery?.refreshExpires).toBe(now + 30 * DAY)
+
+      // Replaying the consumed token returns the same successor and expiry.
+      expect(store.refresh('d1', first.refreshToken)).toEqual(second)
+
+      now += 5 * DAY
+      const third = store.refresh('d1', second.refreshToken)
+      await store.flush()
+      expect(third.refreshTokenExpiresAt).toBe(now + 30 * DAY)
+      expect(persisted.at(-1)!.tokens[hash(third.refreshToken)]!.startedAt).toBe(START)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('caps sliding expiry at the total lifetime from original grant start', async () => {
+    let now = START
+    const spy = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    try {
+      const store = new Store(emptyState(), ACCOUNT, async () => {}, { sliding: true, maxLifetimeDays: 60 })
+      const first = store.register(descriptorFor('d1'))
+      now += 20 * DAY
+      const second = store.refresh('d1', first.refreshToken)
+      expect(second.refreshTokenExpiresAt).toBe(START + 50 * DAY)
+      now += 10 * DAY
+      const third = store.refresh('d1', second.refreshToken)
+      expect(third.refreshTokenExpiresAt).toBe(START + 60 * DAY)
+      now += 10 * DAY
+      const fourth = store.refresh('d1', third.refreshToken)
+      expect(fourth.refreshTokenExpiresAt).toBe(START + 60 * DAY)
+      expect(store.refresh('d1', third.refreshToken)).toEqual(fourth)
+
+      // Once the capped deadline is reached, renewal is rejected as expired.
+      now = START + 60 * DAY
+      expectApiError(() => store.refresh('d1', fourth.refreshToken), 'TOKEN_EXPIRED')
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('keeps legacy records without startedAt working with fixed and sliding policies', () => {
+    let now = START
+    const spy = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    try {
+      // Legacy token shape: no startedAt and no recovery refreshExpires.
+      const legacyState: StoreState = {
+        ...emptyState(),
+        devices: { d1: { descriptor: descriptorFor('d1'), revoked: false, lastSeenAt: 0 } },
+        tokens: {
+          [hash('access')]: { kind: 'access', deviceId: 'd1', expires: START + 3600_000, used: false },
+          [hash('refresh')]: { kind: 'refresh', deviceId: 'd1', expires: START + 30 * DAY, used: false },
+        },
+      }
+      const fixed = new Store(legacyState, ACCOUNT, async () => {})
+      now += 10 * DAY
+      const fixedNext = fixed.refresh('d1', 'refresh')
+      expect(fixedNext.refreshTokenExpiresAt).toBe(START + 30 * DAY)
+      // A recovered legacy predecessor whose metadata lacks refreshExpires still
+      // falls back to its own fixed deadline.
+      expect(fixed.refresh('d1', 'refresh')).toEqual(fixedNext)
+      const fixedSnapshot = legacyState
+      const legacyRecovery = fixedSnapshot.tokens[hash('refresh')]!
+      expect(legacyRecovery.recovery?.refreshExpires).toBe(fixedNext.refreshTokenExpiresAt)
+
+      const state2: StoreState = {
+        ...emptyState(),
+        devices: { d2: { descriptor: descriptorFor('d2'), revoked: false, lastSeenAt: 0 } },
+        tokens: {
+          [hash('legacy-refresh')]: { kind: 'refresh', deviceId: 'd2', expires: START + 30 * DAY, used: false },
+        },
+      }
+      const sliding = new Store(state2, ACCOUNT, async () => {}, { sliding: true })
+      const second = sliding.refresh('d2', 'legacy-refresh')
+      expect(second.refreshTokenExpiresAt).toBe(now + 30 * DAY)
+      expect(state2.tokens[hash(second.refreshToken)]!.startedAt).toBe(START)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('keeps recovered successor deadline authoritative after pruning and reload', async () => {
+    let now = START
+    let persisted = emptyState()
+    const spy = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const persist = async (snapshot: StoreState) => { persisted = clone(snapshot) }
+    try {
+      const d = descriptorFor('d1')
+      const store = new Store(emptyState(), ACCOUNT, persist, { sliding: true })
+      const first = store.register(d)
+      await store.flush()
+      now += 10 * DAY
+      const previous = store.refresh('d1', first.refreshToken)
+      await store.flush()
+      expect(previous.refreshTokenExpiresAt).toBe(START + 40 * DAY)
+
+      const cappedPolicy = { sliding: true, maxLifetimeDays: 30 }
+      const reloaded = new Store(clone(persisted), ACCOUNT, persist, cappedPolicy)
+      now += 10 * DAY
+      const next = reloaded.refresh('d1', previous.refreshToken)
+      await reloaded.flush()
+      expect(next.refreshTokenExpiresAt).toBe(START + 30 * DAY)
+
+      now = next.refreshTokenExpiresAt - 1
+      expect(reloaded.refresh('d1', previous.refreshToken)).toEqual(next)
+      now++
+      expectApiError(() => reloaded.refresh('d1', previous.refreshToken), 'TOKEN_EXPIRED')
+
+      // Prune the expired successor, then reconstruct the Store from storage.
+      reloaded.register(descriptorFor('other'))
+      await reloaded.flush()
+      expect(persisted.tokens[hash(next.refreshToken)]).toBeUndefined()
+      const afterRestart = new Store(clone(persisted), ACCOUNT, persist, cappedPolicy)
+      expectApiError(() => afterRestart.refresh('d1', previous.refreshToken), 'TOKEN_EXPIRED')
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('rolls back a failed sliding rotation and leaves the old token usable', async () => {
+    let now = START
+    let fail = false
+    const persisted: StoreState[] = []
+    const spy = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    try {
+      const store = new Store(emptyState(), ACCOUNT, async snapshot => {
+        if (fail) throw new Error('refresh persist failed')
+        persisted.push(clone(snapshot))
+      }, { sliding: true })
+      const first = store.register(descriptorFor('d1'))
+      await store.flush()
+      now += 10 * DAY
+      fail = true
+      const attempted = store.refresh('d1', first.refreshToken)
+      await expect(store.flush()).rejects.toThrow('refresh persist failed')
+      expect(persisted).toHaveLength(1)
+      expectApiError(() => store.authenticate(attempted.accessToken), 'AUTH_INVALID')
+      expect(persisted.at(-1)!.tokens[hash(first.refreshToken)]!.used).toBe(false)
+
+      fail = false
+      const retried = store.refresh('d1', first.refreshToken)
+      await store.flush()
+      expect(retried.accessToken).not.toBe(attempted.accessToken)
+      expect(retried.refreshTokenExpiresAt).toBe(now + 30 * DAY)
+      expect(persisted).toHaveLength(2)
+      expect(persisted.at(-1)!.tokens[hash(first.refreshToken)]!.recovery?.refreshExpires)
+        .toBe(retried.refreshTokenExpiresAt)
+      expect(store.refresh('d1', first.refreshToken)).toEqual(retried)
+    } finally {
+      spy.mockRestore()
+    }
   })
 })

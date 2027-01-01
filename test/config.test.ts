@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { env, SELF } from 'cloudflare:test'
 import type { Env } from '../src/index.js'
-import { parseMaxUploadBytes } from '../src/config.js'
+import { parseMaxUploadBytes, parseRefreshPolicy } from '../src/config.js'
 import { MAX_WORKSPACE_UPLOAD_BYTES } from '../src/protocol/index.js'
 
 describe('parseMaxUploadBytes', () => {
@@ -25,6 +25,44 @@ describe('parseMaxUploadBytes', () => {
   })
 })
 
+describe('parseRefreshPolicy', () => {
+  it('defaults to fixed expiry when unset, empty or false', () => {
+    expect(parseRefreshPolicy({})).toEqual({ sliding: false })
+    expect(parseRefreshPolicy({ DSH_SERVER_REFRESH_SLIDING_ENABLED: '' })).toEqual({ sliding: false })
+    expect(parseRefreshPolicy({ DSH_SERVER_REFRESH_SLIDING_ENABLED: '   ' })).toEqual({ sliding: false })
+    expect(parseRefreshPolicy({ DSH_SERVER_REFRESH_SLIDING_ENABLED: '0' })).toEqual({ sliding: false })
+    expect(parseRefreshPolicy({ DSH_SERVER_REFRESH_SLIDING_ENABLED: ' false ' })).toEqual({ sliding: false })
+  })
+
+  it('accepts trimmed 1/true and optional max lifetime days', () => {
+    expect(parseRefreshPolicy({ DSH_SERVER_REFRESH_SLIDING_ENABLED: '1' })).toEqual({ sliding: true })
+    expect(parseRefreshPolicy({ DSH_SERVER_REFRESH_SLIDING_ENABLED: ' true ' })).toEqual({ sliding: true })
+    expect(parseRefreshPolicy({ DSH_SERVER_REFRESH_SLIDING_ENABLED: '1', DSH_SERVER_REFRESH_MAX_LIFETIME_DAYS: ' 30 ' }))
+      .toEqual({ sliding: true, maxLifetimeDays: 30 })
+    expect(parseRefreshPolicy({ DSH_SERVER_REFRESH_SLIDING_ENABLED: 'true', DSH_SERVER_REFRESH_MAX_LIFETIME_DAYS: '36500' }))
+      .toEqual({ sliding: true, maxLifetimeDays: 36500 })
+    expect(parseRefreshPolicy({ DSH_SERVER_REFRESH_SLIDING_ENABLED: '1', DSH_SERVER_REFRESH_MAX_LIFETIME_DAYS: '  ' }))
+      .toEqual({ sliding: true })
+  })
+
+  it('rejects invalid booleans, out-of-range days and max lifetime without sliding', () => {
+    for (const flag of ['yes', 'TRUE', 'on', '2', '-1']) {
+      expect(() => parseRefreshPolicy({ DSH_SERVER_REFRESH_SLIDING_ENABLED: flag }))
+        .toThrow(/DSH_SERVER_REFRESH_SLIDING_ENABLED/)
+    }
+    for (const days of ['29', '36501', '365.5', '-1', 'abc']) {
+      expect(() => parseRefreshPolicy({ DSH_SERVER_REFRESH_SLIDING_ENABLED: '1', DSH_SERVER_REFRESH_MAX_LIFETIME_DAYS: days }))
+        .toThrow(/DSH_SERVER_REFRESH_MAX_LIFETIME_DAYS/)
+    }
+    for (const flag of ['', '0', 'false']) {
+      expect(() => parseRefreshPolicy({ DSH_SERVER_REFRESH_SLIDING_ENABLED: flag, DSH_SERVER_REFRESH_MAX_LIFETIME_DAYS: '365' }))
+        .toThrow(/DSH_SERVER_REFRESH_MAX_LIFETIME_DAYS/)
+    }
+    expect(() => parseRefreshPolicy({ DSH_SERVER_REFRESH_MAX_LIFETIME_DAYS: '365' }))
+      .toThrow(/DSH_SERVER_REFRESH_MAX_LIFETIME_DAYS/)
+  })
+})
+
 describe('misconfiguration is diagnosable', () => {
   it('keeps the edge health check independent of the object', async () => {
     const res = await SELF.fetch('https://remote.test/health')
@@ -37,6 +75,8 @@ describe('misconfiguration is diagnosable', () => {
     ['DSH_SERVER_STUN_URLS', 'invalid-private-value'],
     ['DSH_SERVER_CLOUDFLARE_TURN_TTL_SECONDS', 'invalid-private-value'],
     ['DSH_SERVER_MAX_UPLOAD_BYTES', 'invalid-private-value'],
+    ['DSH_SERVER_REFRESH_SLIDING_ENABLED', 'invalid-private-value'],
+    ['DSH_SERVER_REFRESH_MAX_LIFETIME_DAYS', 'invalid-private-value'],
   ] as const)('reports 503 without echoing the value of %s', async (name, value) => {
     // Each configuration needs its own instance so boot() sees the new bindings.
     const bindings = env as Env

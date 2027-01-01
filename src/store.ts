@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { accountDeviceDescriptorSchema, type AccountDeviceDescriptor } from './protocol/index.js'
+import type { RefreshPolicy } from './config.js'
 import { z } from 'zod'
 
 export class ApiError extends Error {
@@ -14,7 +15,11 @@ export const equal = (left: string, right: string): boolean => {
 
 const tokenSchema = z.object({
   kind: z.enum(['access', 'refresh']), deviceId: z.string(), expires: z.number(), used: z.boolean(),
-  recovery: z.object({ nonce: z.string().regex(/^[A-Za-z0-9_-]{43}$/), accessExpires: z.number().int().positive() }).optional(),
+  startedAt: z.number().int().optional(),
+  recovery: z.object({
+    refreshExpires: z.number().int().positive().optional(),
+    nonce: z.string().regex(/^[A-Za-z0-9_-]{43}$/), accessExpires: z.number().int().positive(),
+  }).optional(),
 })
 const savedDeviceSchema = z.object({ descriptor: accountDeviceDescriptorSchema, revoked: z.boolean(), lastSeenAt: z.number() })
 export const stateSchema = z.object({
@@ -24,6 +29,10 @@ export const stateSchema = z.object({
 export type StoreState = z.infer<typeof stateSchema>
 type SavedDevice = z.infer<typeof savedDeviceSchema>
 type SavedToken = z.infer<typeof tokenSchema>
+const DAY = 86_400_000
+const REFRESH_WINDOW = 30 * DAY
+// Legacy records kept the initial 30-day deadline, so recover their grant start.
+const grantStart = (record: SavedToken) => record.startedAt ?? record.expires - REFRESH_WINDOW
 type IssuedTokens = {
   accessToken: string
   refreshToken: string
@@ -66,6 +75,7 @@ export class Store {
     private readonly state: StoreState,
     readonly account: string,
     private readonly persist: (state: StoreState) => Promise<void>,
+    private readonly refreshPolicy: RefreshPolicy = { sliding: false },
   ) {}
 
   async flush(): Promise<void> {
@@ -129,6 +139,13 @@ export class Store {
     previous?: { token: string; record: SavedToken },
   ): IssuedTokens {
     const now = Date.now()
+    const startedAt = previous ? grantStart(previous.record) : now
+    const { sliding, maxLifetimeDays } = this.refreshPolicy
+    const deadline = previous && !sliding ? previous.record.expires : now + REFRESH_WINDOW
+    const expiresAt = maxLifetimeDays === undefined
+      ? deadline
+      : Math.min(deadline, startedAt + maxLifetimeDays * DAY)
+    if (expiresAt <= now) throw new ApiError('TOKEN_EXPIRED', 401)
     const tokens: Record<string, SavedToken> = {}
     for (const [key, value] of Object.entries(draft.tokens)) {
       if (value.expires <= now) continue
@@ -139,17 +156,20 @@ export class Store {
     }
     if (Object.keys(tokens).length + 2 > 16384) throw new ApiError('RATE_LIMITED', 429)
     const accessTokenExpiresAt = now + 60 * 60_000
-    const expiresAt = previous?.record.expires ?? now + 30 * 86400_000
     const nonce = secret()
     const { accessToken, refreshToken } = previous
       ? successor(previous.token, nonce, deviceId)
       : { accessToken: secret(), refreshToken: secret() }
     if (previous) {
       const previousKey = hash(previous.token)
-      tokens[previousKey] = { ...previous.record, used: true, recovery: { nonce, accessExpires: accessTokenExpiresAt } }
+      tokens[previousKey] = {
+        ...previous.record,
+        used: true,
+        recovery: { nonce, refreshExpires: expiresAt, accessExpires: accessTokenExpiresAt },
+      }
     }
     tokens[hash(accessToken)] = { kind: 'access', deviceId, expires: accessTokenExpiresAt, used: false }
-    tokens[hash(refreshToken)] = { kind: 'refresh', deviceId, expires: expiresAt, used: false }
+    tokens[hash(refreshToken)] = { kind: 'refresh', deviceId, startedAt, expires: expiresAt, used: false }
     this.save({ ...draft, tokens }, previous ? undefined : deviceId)
     return { accessToken, refreshToken, accessTokenExpiresAt, refreshTokenExpiresAt: expiresAt }
   }
@@ -163,14 +183,19 @@ export class Store {
 
   refresh(deviceId: string, token: string): IssuedTokens {
     this.get(deviceId)
+    const now = Date.now()
     const record = this.state.tokens[hash(token)]
     if (!record || record.kind !== 'refresh' || record.deviceId !== deviceId) throw new ApiError('AUTH_INVALID', 401)
-    if (record.expires <= Date.now()) throw new ApiError('TOKEN_EXPIRED', 401)
+    if (record.expires <= now) throw new ApiError('TOKEN_EXPIRED', 401)
     if (!record.used) return this.issueTokens(this.state, deviceId, { token, record })
     if (!record.recovery) throw new ApiError('AUTH_INVALID', 401)
+    // A lifetime cap can expire the successor before its predecessor. The
+    // persisted successor deadline stays authoritative after pruning/eviction.
+    const refreshExpires = record.recovery.refreshExpires ?? record.expires
+    if (refreshExpires <= now) throw new ApiError('TOKEN_EXPIRED', 401)
     const pair = successor(token, record.recovery.nonce, deviceId)
     const next = this.state.tokens[hash(pair.refreshToken)]
-    if (!next || next.kind !== 'refresh' || next.deviceId !== deviceId || next.expires !== record.expires) throw new ApiError('INTERNAL_ERROR', 503)
+    if (!next || next.kind !== 'refresh' || next.deviceId !== deviceId || next.expires !== refreshExpires || grantStart(next) !== grantStart(record)) throw new ApiError('INTERNAL_ERROR', 503)
     if (next.used) throw new ApiError('AUTH_INVALID', 401)
     const access = this.state.tokens[hash(pair.accessToken)]
     if (access ? access.kind !== 'access' || access.deviceId !== deviceId || access.expires !== record.recovery.accessExpires
